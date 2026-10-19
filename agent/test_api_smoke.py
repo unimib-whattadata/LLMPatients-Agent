@@ -5,6 +5,7 @@ runtime integration, persistence and response schemas, not generation quality.
 """
 
 import json
+import shutil
 import socket
 import tempfile
 import unittest
@@ -20,6 +21,7 @@ from langgraph.store.memory import InMemoryStore
 from agent.test_session_memory import api, builder
 from agent.core import questionnaire_runner
 from agent.core.memory_store import JsonlMemoryStore
+from agent.core.patient_profile import PatientProfile
 
 
 class SyntheticModel:
@@ -82,6 +84,44 @@ class TestAPISmoke(unittest.TestCase):
         second = self.client.post("/patient", json=self.patient_payload)
         self.assertEqual(second.status_code, 200)
         self.assertEqual(second.json()["code"], "PATIENT_EXISTS")
+        self.assertEqual(len(list(self.patients.glob("*.yaml"))), 1)
+
+    def test_distributed_profiles_are_reused_by_their_declared_identifiers(self):
+        source = Path(__file__).resolve().parents[1] / "data" / "patients"
+        original = {}
+        for path in source.glob("*.yaml"):
+            target = self.patients / path.name
+            shutil.copyfile(path, target)
+            original[target.name] = target.read_bytes()
+        self.assertEqual(len(original), 10)
+        for name in sorted(original):
+            profile = PatientProfile.from_file(str(self.patients / name))
+            payload = {**self.patient_payload, "id": profile.patient_id}
+            with self.subTest(profile=name):
+                for endpoint in ("/patients", "/patient"):
+                    response = self.client.post(endpoint, json=payload)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertEqual(response.json()["status"], "exists")
+                    self.assertEqual(response.json()["external_patient_id"], Path(name).stem)
+        self.assertEqual({path.name: path.read_bytes() for path in self.patients.glob("*.yaml")}, original)
+
+    def test_declared_legacy_identifier_uses_the_original_profile_for_chat(self):
+        source = Path(__file__).resolve().parents[1] / "data" / "patients" / "jason_smith_001.yaml"
+        target = self.patients / source.name
+        shutil.copyfile(source, target)
+        original = target.read_bytes()
+        created = self.client.post("/patients", json={**self.patient_payload, "id": "Jason_001"})
+        self.assertEqual(created.status_code, 200, created.text)
+        self.assertEqual(created.json()["status"], "exists")
+        self.assertEqual(created.json()["external_patient_id"], "jason_smith_001")
+        response = self.client.post("/chat-response", json={
+            "external_patient_id": created.json()["external_patient_id"],
+            "therapist_id": "offline-therapist", "session_id": "legacy-profile",
+            "step_id": 1, "user_message": "How are you feeling today?",
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["patient_name"], "Jason Smith")
+        self.assertEqual(target.read_bytes(), original)
         self.assertEqual(len(list(self.patients.glob("*.yaml"))), 1)
 
     def test_real_graph_chat_finalization_and_next_session(self):

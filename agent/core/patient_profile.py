@@ -525,7 +525,7 @@ class PatientProfile(BaseModel):
 
 
 def resolve_patient_profile_path(patient_id: str, patients_dir: Path) -> Path:
-    """Resolve a patient profile path from YAML files only."""
+    """Resolve a YAML filename or an identifier declared by a patient profile."""
     requested = Path(patient_id)
     if requested.suffix:
         if requested.suffix.lower() not in SUPPORTED_PATIENT_EXTENSIONS:
@@ -542,6 +542,29 @@ def resolve_patient_profile_path(patient_id: str, patients_dir: Path) -> Path:
         candidate = patients_dir / f"{patient_id}{ext}"
         if candidate.exists():
             return candidate
+    # Some distributed profiles retain legacy IDs that differ from their
+    # filenames. Reuse that complete profile instead of creating a generic copy.
+    if yaml is None:
+        raise ModuleNotFoundError("PyYAML is required to resolve patient identifiers")
+    matches = []
+    for candidate in sorted(patients_dir.iterdir()) if patients_dir.exists() else []:
+        if not candidate.is_file() or candidate.suffix.lower() not in SUPPORTED_PATIENT_EXTENSIONS:
+            continue
+        with candidate.open(encoding="utf-8") as stream:
+            raw = yaml.safe_load(stream) or {}
+        if not isinstance(raw, dict):
+            continue
+        identifiers = raw.get("identifiers") or {}
+        if not isinstance(identifiers, dict):
+            identifiers = {}
+        aliases = [candidate.stem, raw.get("patientId"), raw.get("patient_id"),
+                   identifiers.get("patientId"), identifiers.get("externalPatientId")]
+        if patient_id.casefold() in {value.strip().casefold() for value in aliases if isinstance(value, str)}:
+            matches.append(candidate)
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise ValueError(f"Ambiguous patient identifier: {patient_id}")
     raise FileNotFoundError(
         f"Patient YAML file not found for '{patient_id}' in {patients_dir} "
         f"(supported: {', '.join(SUPPORTED_PATIENT_EXTENSIONS)})"

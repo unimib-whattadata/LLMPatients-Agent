@@ -19,6 +19,7 @@ except ImportError:
     torch = None
 
 from langgraph.graph import StateGraph
+from agent.core.encoder import load_encoder
 from agent.core.prompt_builder import build_prompt
 from agent.core.memory_store import JsonlMemoryStore
 from agent.core.factual_memory import EvidenceMemory, MemoryExtractionError
@@ -33,7 +34,6 @@ from agent.core.patient_profile import (
 from agent.core.safety import SAFETY_PATTERNS, FOLLOW_UP_CUES, CONTEXT_EVENT_KEYWORDS
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langchain_core.runnables import RunnableLambda
-from sentence_transformers import SentenceTransformer
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.store.memory import InMemoryStore
 
@@ -58,7 +58,7 @@ if torch is not None and hasattr(torch, "xpu") and torch.xpu.is_available():
 else:
     embedding_device = "cpu"
 
-st_model = SentenceTransformer("all-MiniLM-L6-v2", device=embedding_device)
+st_model = load_encoder(device=embedding_device)
 
 CHECKPOINTER = MemorySaver()
 PROFILE_CACHE: Dict[str, dict] = {}
@@ -149,16 +149,14 @@ atexit.register(_shutdown_summary_executor)
 
 
 def _get_cached_profile(patient_id: str, path: Path) -> PatientProfile:
-    """Load a patient profile from disk and memoize it for subsequent requests."""
+    """Cache the source profile and return a conversation-local mutable copy."""
     if patient_id not in PROFILE_CACHE:
-        loaded = PatientProfile.from_file(str(path))
-        PROFILE_CACHE[patient_id] = loaded
-        return loaded
+        PROFILE_CACHE[patient_id] = PatientProfile.from_file(str(path))
     cached = PROFILE_CACHE[patient_id]
     if isinstance(cached, dict):
         cached = PatientProfile(**cached)
         PROFILE_CACHE[patient_id] = cached
-    return cached
+    return cached.model_copy(deep=True)
 
 
 def _trait_baseline_from_profile(profile: PatientProfile) -> Dict[str, float]:
@@ -886,7 +884,7 @@ def load_profile(state):
     if not hasattr(profile, "current_emotional_state"):
         profile.current_emotional_state = core.lower()
     if not getattr(profile, "emotion_state", None):
-        profile.emotion_state = dict(DEFAULT_TRAIT_BASELINE)
+        profile.emotion_state = _trait_baseline_from_profile(profile)
 
     stored_summary = load_long_term_summary(patient_id, therapist_id)
     stored_reflection = load_latest_session_reflection(patient_id, therapist_id)
@@ -907,7 +905,7 @@ def load_profile(state):
 
 
 def _prior_bias_vector(label: Optional[str], baseline: Dict[str, float]) -> Optional[Dict[str, float]]:
-    """Bias the previous vector toward the classifier signal without overwriting state."""
+    """Build a classifier target for weak blending after the temporal update."""
     if not label:
         return None
     key = _normalize_emotion_key(label)
@@ -983,7 +981,7 @@ def update_emotional_state(state):
         baseline,
         volatility_level=volatility,
         event=event,
-        previous_state=prior_bias or previous,
+        previous_state=previous,
     )
     if prior_bias:
         snapshot = _blend_emotion_bias(snapshot, prior_bias, baseline)

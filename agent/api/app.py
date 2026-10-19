@@ -578,8 +578,8 @@ async def create_patient(req: PatientInitRequest):
         return PatientInitResponse(
             status="exists",
             code="PATIENT_EXISTS",
-            external_patient_id=patient_id,
-            message="Paziente già presente nel sistema esterno",
+            external_patient_id=existing_path.stem,
+            message="Patient already exists in the external system",
             timestamp=_utc_now(),
         )
 
@@ -592,7 +592,7 @@ async def create_patient(req: PatientInitRequest):
         status="success",
         code="PATIENT_CREATED",
         external_patient_id=patient_id,
-        message="Paziente inizializzato correttamente nel sistema esterno",
+        message="Patient initialized successfully in the external system",
         timestamp=_utc_now(),
     )
 

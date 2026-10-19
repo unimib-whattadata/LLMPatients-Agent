@@ -1,4 +1,4 @@
-"""Check memory finalization without network calls or model downloads."""
+"""Check session memory and affective-state propagation without model calls."""
 import asyncio
 import json
 import os
@@ -50,6 +50,16 @@ with tempfile.TemporaryDirectory() as _import_dir:
 
 
 class TestSessionMemory(unittest.TestCase):
+    def test_runtime_initializes_the_required_encoder_revision(self):
+        from agent.core.encoder import ENCODER_MODEL_ID, ENCODER_REVISION
+
+        _sentence_transformers.SentenceTransformer.assert_called_once_with(
+            ENCODER_MODEL_ID,
+            revision=ENCODER_REVISION,
+            device=builder.embedding_device,
+            local_files_only=False,
+        )
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
@@ -313,6 +323,122 @@ class TestSessionMemory(unittest.TestCase):
                                                         query="pass", topic={"top": "unrelated", "sub": "other"})
         self.assertEqual(found, ["The pass is Amber Moon."])
         self.assertTrue(all("topic_key" not in call.kwargs["filter"] for call in builder.LONG_TERM_STORE.search.call_args_list))
+
+
+class TestEmotionalStateUpdate(unittest.TestCase):
+    def setUp(self):
+        self.baseline = {emotion: 0.5 for emotion in builder.EMOTIONS}
+        noise = patch("agent.core.emotion_model.sample_noise", return_value={
+            emotion: 0.0 for emotion in builder.EMOTIONS
+        })
+        noise.start()
+        self.addCleanup(noise.stop)
+
+    def profile(self, previous=None, baseline=None):
+        return builder.PatientProfile(
+            patientId="synthetic-r02", name="Synthetic patient",
+            emotionTraits={"trait_baseline": baseline or self.baseline,
+                           "volatility_level": "medium"},
+            emotion_state={} if previous is None else {
+                emotion: previous for emotion in builder.EMOTIONS
+            },
+        )
+
+    def state(self, previous=None, *, label="FEAR", profile_previous=None):
+        return builder.State(
+            patient_id="synthetic-r02", therapist_id="therapist", session_id="session",
+            patient_profile=self.profile(profile_previous),
+            user_input="neutral brief", safe_user_input="neutral brief",
+            classified_emotion=label,
+            emotion_state={} if previous is None else {
+                emotion: previous for emotion in builder.EMOTIONS
+            },
+        )
+
+    def test_valid_classifier_labels_preserve_previous_affective_state(self):
+        for label in builder.EMOTIONS:
+            with self.subTest(label=label):
+                low = builder.update_emotional_state(self.state(0.1, label=label))["emotion_state"]
+                high = builder.update_emotional_state(self.state(0.9, label=label))["emotion_state"]
+                self.assertGreater(high[label], low[label])
+                self.assertGreater(high["PLAY"], low["PLAY"])
+                self.assertTrue(all(0.0 <= value <= 1.0 for value in high.values()))
+
+    def test_classifier_is_a_bounded_bias_rather_than_a_state_reset(self):
+        unbiased = builder.update_emotional_state(self.state(0.1, label=None))["emotion_state"]
+        biased = builder.update_emotional_state(self.state(0.1, label="FEAR"))["emotion_state"]
+        self.assertGreater(biased["FEAR"], unbiased["FEAR"])
+        for emotion in builder.EMOTIONS:
+            self.assertLessEqual(abs(biased[emotion] - unbiased[emotion]), 0.15)
+
+    def test_missing_or_invalid_classifier_does_not_replace_previous_state(self):
+        for label in (None, "not-an-emotion"):
+            with self.subTest(label=label):
+                low = builder.update_emotional_state(self.state(0.1, label=label))["emotion_state"]
+                high = builder.update_emotional_state(self.state(0.9, label=label))["emotion_state"]
+                self.assertGreater(high["FEAR"], low["FEAR"])
+                neutral = builder.update_emotional_state(self.state(0.1, label=None))["emotion_state"]
+                self.assertEqual(low, neutral)
+
+    def test_explicit_state_takes_precedence_over_profile_fallback(self):
+        actual = builder.update_emotional_state(self.state(0.1, profile_previous=0.9))["emotion_state"]
+        expected = builder.update_emotional_state(self.state(0.1))["emotion_state"]
+        self.assertEqual(actual, expected)
+
+    def test_empty_state_uses_its_profile_previous_vector(self):
+        low = builder.update_emotional_state(self.state(profile_previous=0.1))["emotion_state"]
+        high = builder.update_emotional_state(self.state(profile_previous=0.9))["emotion_state"]
+        self.assertGreater(high["FEAR"], low["FEAR"])
+
+    def test_next_turn_uses_the_updated_vector_when_classifier_label_changes(self):
+        state = self.state(0.9)
+        builder.update_emotional_state(state)
+        state.classified_emotion = "CARE"
+        continued = builder.update_emotional_state(state)["emotion_state"]
+        fresh = builder.update_emotional_state(self.state(0.5, label="CARE"))["emotion_state"]
+        self.assertGreater(continued["FEAR"], fresh["FEAR"])
+        self.assertEqual(state.low_salience_streak, 2)
+        self.assertEqual(state.patient_profile.emotion_state, continued)
+
+    def test_checkpoint_roundtrip_retains_vector_and_decay_history(self):
+        from agent.utils.run_logger import _state_snapshot, _hydrate_snapshot
+        uninterrupted = self.state(0.9)
+        builder.update_emotional_state(uninterrupted)
+        persisted = _state_snapshot(uninterrupted.model_dump())
+        restored = _hydrate_snapshot(json.loads(json.dumps(persisted)))
+        resumed = builder.State(**{
+            **restored, "patient_id": "synthetic-r02", "patient_profile": self.profile(0.1),
+            "user_input": "neutral brief", "safe_user_input": "neutral brief",
+            "classified_emotion": "FEAR",
+        })
+        expected = builder.update_emotional_state(uninterrupted)
+        actual = builder.update_emotional_state(resumed)
+        self.assertEqual(actual["emotion_state"], expected["emotion_state"])
+        self.assertEqual(actual["low_salience_streak"], expected["low_salience_streak"])
+
+    def test_cached_profile_does_not_share_mutable_affect_between_conversations(self):
+        original = self.profile()
+        with patch.object(builder, "PROFILE_CACHE", {}), \
+                patch.object(builder.PatientProfile, "from_file", return_value=original) as load:
+            first = builder._get_cached_profile("synthetic-r02", Path("unused.yaml"))
+            first.emotion_state["FEAR"] = 0.99
+            first.emotionTraits.trait_baseline["FEAR"] = 0.01
+            second = builder._get_cached_profile("synthetic-r02", Path("unused.yaml"))
+            self.assertEqual(second.emotion_state, {})
+            self.assertEqual(second.emotionTraits.trait_baseline["FEAR"], 0.5)
+            self.assertIsNot(first, second)
+            load.assert_called_once()
+
+    def test_new_profile_initializes_affect_from_its_own_trait_baseline(self):
+        baseline = {**self.baseline, "FEAR": 0.85, "CARE": 0.2}
+        profile = self.profile(baseline=baseline)
+        state = builder.State(patient_id="synthetic-r02", therapist_id="therapist")
+        with patch.object(builder, "_get_cached_profile", return_value=profile), \
+                patch.object(builder, "resolve_patient_profile_path", return_value=Path("unused.yaml")), \
+                patch.object(builder, "load_long_term_summary", return_value=None), \
+                patch.object(builder, "load_latest_session_reflection", return_value=None):
+            loaded = builder.load_profile(state)
+        self.assertEqual(loaded["patient_profile"].emotion_state, baseline)
 
 
 if __name__ == "__main__":

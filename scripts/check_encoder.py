@@ -3,21 +3,25 @@
 import json
 import os
 import socket
+import sys
+from pathlib import Path
 from unittest.mock import patch
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from agent.core.encoder import ENCODER_MODEL_ID, ENCODER_REVISION, load_encoder
 
 os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["TRANSFORMERS_OFFLINE"] = "1"
-ENCODER_REVISION = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
 
 
 def main():
     with patch.object(socket.socket, "connect", side_effect=RuntimeError("Offline encoder check forbids networking")), \
          patch.object(socket, "create_connection", side_effect=RuntimeError("Offline encoder check forbids networking")):
         import numpy as np
-        from sentence_transformers import SentenceTransformer
-
-        model = SentenceTransformer("all-MiniLM-L6-v2", revision=ENCODER_REVISION,
-                                    device="cpu", local_files_only=True)
+        model = load_encoder(device="cpu", local_files_only=True)
         texts = ["A wholly synthetic patient enjoys walking outdoors.",
                  "A fictional person likes a walk in the park.",
                  "The synthetic spaceship flies between planets."]
@@ -29,7 +33,8 @@ def main():
         print(json.dumps({"shape": list(vectors.shape), "finite": bool(np.isfinite(vectors).all()),
                           "related_similarity": float(similarities[0, 1]),
                           "unrelated_similarity": float(similarities[0, 2]),
-                          "device": "cpu", "revision": ENCODER_REVISION,
+                          "device": "cpu", "model_id": ENCODER_MODEL_ID,
+                          "revision": ENCODER_REVISION,
                           "network": "disabled", "passed": True}))
     return 0
 

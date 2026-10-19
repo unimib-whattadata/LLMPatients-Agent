@@ -27,8 +27,22 @@ temperature=0.7
 max_tokens=512
 ```
 
-The backend also loads the real `all-MiniLM-L6-v2` encoder. Its weights must be
-available locally for offline startup. Model weights are not included here.
+The backend loads `sentence-transformers/all-MiniLM-L6-v2` at the immutable
+revision `1110a243fdf4706b3f48f1d95db1a4f5529b4d41`. The runtime and
+`scripts/check_encoder.py` share the loader in `agent/core/encoder.py`; a missing
+revision raises an error without falling back to another version. Model weights
+are not included here. On a connected machine, populate the Hugging Face cache
+used by the runtime, then check it offline:
+
+```sh
+python -c "from agent.core.encoder import load_encoder; load_encoder(device='cpu')"
+python scripts/check_encoder.py
+```
+
+For offline startup, use the same cache and set `HF_HUB_OFFLINE=1` and
+`TRANSFORMERS_OFFLINE=1`. This revision binding applies to the current runtime;
+historical experiment snapshots retain their recorded configurations.
+
 Vertex AI additionally needs `GCP_PROJECT`, `GCP_LOCATION` and a private
 `GOOGLE_APPLICATION_CREDENTIALS` file. Local vLLM requires a separately installed,
 compatible model and hardware stack. The runtime manifest covers cloud/Ollama
@@ -68,6 +82,11 @@ Capacity errors return HTTP `503`, `Retry-After` and code `vertex_rate_limited`;
 retry after the indicated delay. Failed memory generation keeps the session open.
 
 ## Tests and sharing
+
+The current affective-state update retains the previous vector and applies
+classifier bias afterwards. Profile copies isolate mutable state between
+conversations. See [the maintenance note](docs/affective-state-maintenance.md)
+for regression coverage and the distinction from historical experiment sources.
 
 [Offline validation](docs/runtime-validation.md) uses the pinned test lock and
 explicit synthetic model/encoder fixtures. Real model availability is a separate
