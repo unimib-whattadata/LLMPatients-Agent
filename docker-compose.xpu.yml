@@ -1,0 +1,10 @@
+services:
+  api:
+    build:
+      args:
+        BASE_IMAGE: ${LLMPATIENTS_AGENT_XPU_BASE_IMAGE:-intel/vllm}
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - "${LLMPATIENTS_AGENT_RENDER_GROUP:-109}"
+    ipc: host

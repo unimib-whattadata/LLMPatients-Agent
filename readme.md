@@ -22,13 +22,12 @@ Stateful virtual patient agent backend for psychotherapy training, built with Fa
 - [Project Structure](#project-structure)
 - [Troubleshooting](#troubleshooting)
 - [Security](#security)
-- [Citation](#citation)
 
 ## Overview
 
-LLMPatients-Agent is the external patient/orchestrator service used by LLMPatients simulations. It loads a structured virtual patient profile, runs each therapist turn through a LangGraph pipeline, generates a patient response through either local vLLM or Vertex AI, and persists session memory for continuity across future sessions.
+LLMPatients-Agent is the external patient/orchestrator service used by LLMPatients simulations. It loads a structured virtual patient profile, runs each therapist turn through a LangGraph pipeline, generates a patient response through Ollama, vLLM, or Vertex AI, and persists session memory for continuity across future sessions.
 
-The service is designed to pair with LLMPatients-App in remote API mode. The app can initialize patients through `/patients`, request patient turns through `/chat-response`, and close a session through `/session-end`.
+The service is designed to pair with LLMPatients-App in remote API mode. The app can initialize patients through `POST /patient`, request patient turns through `POST /chat-response`, and close a session through `POST /session-end`.
 
 Patient profiles are YAML files under `data/patients/`. Runtime memory is persisted as JSONL under `data/memory/`, while session run snapshots are stored under `tests/runs/` when generated locally.
 
@@ -38,7 +37,7 @@ Patient profiles are YAML files under `data/patients/`. Runtime memory is persis
 - Multi-session conversation state with short-term messages, long-term summaries, session reflections and episodic memory.
 - LangGraph turn pipeline for profile loading, safety filtering, topic/emotion classification, prompt building, generation and memory updates.
 - Symbolic emotion dynamics inspired by Panksepp systems: `SEEKING`, `FEAR`, `RAGE`, `LUST`, `CARE`, `PANIC_GRIEF`, `PLAY`.
-- Local LLM provider through vLLM, with optional Intel XPU support.
+- Local LLM providers through Ollama or vLLM, with optional Intel XPU support for vLLM.
 - Vertex AI provider for Gemini-based generation when Google Cloud credentials are available.
 - FastAPI endpoints compatible with external simulation clients.
 - Clinical questionnaire runner for YAML questionnaire definitions and persisted JSON results.
@@ -50,18 +49,18 @@ Patient profiles are YAML files under `data/patients/`. Runtime memory is persis
 - **Runtime**: Python 3.10+
 - **API**: FastAPI, Uvicorn, Pydantic
 - **Agent workflow**: LangGraph, LangChain Core
-- **LLM providers**: local vLLM or Google Vertex AI
+- **LLM providers**: Ollama, local vLLM, and Google Vertex AI
 - **Embeddings**: SentenceTransformers `all-MiniLM-L6-v2`
 - **Data formats**: YAML patient/questionnaire definitions, JSON/JSONL runtime artifacts
 - **Container support**: Dockerfile plus Docker Compose service for the API
 
 ## Requirements
 
-- Python 3.10 or newer. Python 3.11 is recommended for local tests.
+- Python 3.11 is recommended for the local setup below.
 - `pip` and a virtual environment.
-- A valid `model_id` for `model_provider=local`.
-- GPU/XPU resources for local vLLM in realistic runs.
-- Optional Google Cloud project and credentials for `model_provider=vertex_ai`.
+- A running Ollama server and an installed model for the default setup.
+- For vLLM, a compatible vLLM/PyTorch installation, GPU or XPU, and a valid `model_id`.
+- For Vertex AI, a Google Cloud project, credentials, and a model available in the configured location.
 - Optional Docker and Docker Compose for containerized API deployment.
 
 ## Quick Start
@@ -72,59 +71,59 @@ Patient profiles are YAML files under `data/patients/`. Runtime memory is persis
 git clone https://github.com/unimib-whattadata/LLMPatients-Agent.git
 cd LLMPatients-Agent
 
-python3 -m venv .venv
+python3.11 -m venv .venv
 source .venv/bin/activate
 
-pip install --upgrade pip
-pip install -r agent/requirements.txt
+python -m pip install --upgrade pip
+python -m pip install -r agent/requirements-xpu.txt
 ```
 
-> [!NOTE]
-> For containerized deployments using the optimized Intel XPU Docker base image (`intel/vllm`), the `Dockerfile` automatically utilizes a separate lightweight dependency manifest at `agent/requirements-xpu.txt` to prevent conflict or override with preloaded hardware-specific libraries.
-
+`agent/requirements-xpu.txt` contains the API and embedding dependencies shared by the local setup and the Docker image. vLLM requires a separate installation selected for the host's Python version and hardware.
 
 ### 2. Create `.env`
 
 ```bash
-cp .env.example .env
+cp -n .env.example .env
 ```
 
-Minimum local configuration:
+The example `.env` uses Ollama on the same machine. Start the Ollama server if it is stopped, then pull the model. Set `model_id` to its exact Ollama tag if you choose a different installed model.
+
+```bash
+ollama pull qwen3:4b
+```
+
+```env
+model_provider=ollama
+model_id=qwen3:4b
+ollama_base_url=http://localhost:11434
+```
+
+For vLLM, install a compatible vLLM/PyTorch stack and select a model that fits the available accelerator. Set `cache_path` to an existing cache directory if needed.
 
 ```env
 model_provider=local
-model_id=meta-llama/Llama-2-7b-chat-hf
+model_id=your-vllm-model-id
 temperature=0.7
 max_tokens=512
-max_model_len=8192
-cache_path=/absolute/path/to/hf-cache
 ```
 
-Vertex AI configuration:
+For Vertex AI, choose a model available to your project in the configured location and save the credentials file at the path specified in `.env`.
 
 ```env
 model_provider=vertex_ai
-model_id=gemini-2.5-flash
+model_id=your-vertex-model-id
 GCP_PROJECT=your-gcp-project
 GCP_LOCATION=us-central1
 GOOGLE_APPLICATION_CREDENTIALS=config/vertex-ai-api-key.json
 ```
 
-Ollama configuration:
-
-```env
-model_provider=ollama
-model_id=Qwen3:4b
-ollama_base_url=http://localhost:11434
-```
-
 ### 3. Run the API
 
 ```bash
-PYTHONPATH=. uvicorn agent.api.app:app --reload --host 0.0.0.0 --port 8000
+python -m uvicorn agent.api.app:app --host 127.0.0.1 --port 8000
 ```
 
-Open [http://localhost:8000/docs](http://localhost:8000/docs) for FastAPI docs.
+Open [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs) for the API schema. The agent may download its embedding model on the first startup.
 
 ### 4. Run a CLI session
 
@@ -135,6 +134,8 @@ PYTHONPATH=. python3 scripts/chat_cli.py \
 ```
 
 ### 5. Send a chat turn through the API
+
+The example uses a profile bundled with the repository. To initialize a new profile, send it to `POST /patient` first. The request schema is available in the FastAPI docs.
 
 ```bash
 curl -X POST http://localhost:8000/chat-response \
@@ -169,19 +170,20 @@ When LLMPatients-App runs in remote API mode against this service, set the App `
 ```env
 API="remote"
 API_BASE_URL="http://localhost:8000"
-API_INITIALIZE_PATIENT_ENDPOINT="/patients"
+API_INITIALIZE_PATIENT_ENDPOINT="/patient"
 API_CHAT_RESPONSE_ENDPOINT="/chat-response"
+API_SESSION_END_ENDPOINT="/session-end"
 API_TIMEOUT_INITIALIZE_PATIENT="120000"
 API_TIMEOUT_CHAT_RESPONSE="120000"
 ```
 
-When LLMPatients-App itself runs in Docker and this Agent is exposed on the host, use `API_BASE_URL="http://host.docker.internal:8000"` in the App container.
+When LLMPatients-App runs on Docker Desktop, use `API_BASE_URL="http://host.docker.internal:8000"` in the App container and make sure the API listens on an address reachable from the container. Use the actual host port if it differs from `8000`.
 
 ## Environment Variables
 
 | Variable | Required | Description |
 | --- | --- | --- |
-| `model_provider` | Yes | `local`, `vertex_ai`, or `ollama`. Defaults to `local`. |
+| `model_provider` | Yes | `local` for vLLM, `vertex_ai`, or `ollama`. The example `.env` selects `ollama`. |
 | `model_id` | Yes | Local model id, Vertex/Gemini model id, or Ollama model tag. |
 | `temperature` | Optional | Generation temperature. Defaults to `0.7`. |
 | `max_tokens` | Optional | Maximum output tokens per generation. Defaults to `512`. |
@@ -210,13 +212,15 @@ When LLMPatients-App itself runs in Docker and this Agent is exposed on the host
 
 ### Docker Compose Variables
 
-`docker-compose.yml` follows the same root `.env` convention as LLMPatients-App. Lowercase variables are passed directly to the Python runtime; `LLMPATIENTS_AGENT_*` variables configure Compose itself.
+Compose reads the root `.env` for interpolation and passes it to the API service. `LLMPATIENTS_AGENT_*` variables configure the Compose deployment.
 
 | Variable | Description |
 | --- | --- |
 | `LLMPATIENTS_AGENT_IMAGE` | Image tag built and run by Compose. Defaults to `llmpatients-agent:latest`. |
-| `LLMPATIENTS_AGENT_BASE_IMAGE` | Docker base image. Defaults to `intel/vllm`. |
+| `LLMPATIENTS_AGENT_BASE_IMAGE` | Base image for the standard service. Defaults to `python:3.11-slim`. |
+| `LLMPATIENTS_AGENT_HOST` | Host address for the published port. Defaults to `127.0.0.1`. |
 | `LLMPATIENTS_AGENT_PORT` | Host port mapped to container port `8000`. Defaults to `8000`. |
+| `LLMPATIENTS_AGENT_XPU_BASE_IMAGE` | Base image selected by the Intel XPU override. Defaults to `intel/vllm`. |
 | `LLMPATIENTS_AGENT_RENDER_GROUP` | Linux render group id for `/dev/dri` when using `docker-compose.xpu.yml`. Defaults to `109`. |
 
 ## Runtime Workflow
@@ -268,7 +272,7 @@ SCID extracts are present as structured YAML data but are marked non-runnable be
 
 | Command | Purpose |
 | --- | --- |
-| `PYTHONPATH=. uvicorn agent.api.app:app --reload --port 8000` | Start the FastAPI server in development. |
+| `python -m uvicorn agent.api.app:app --host 127.0.0.1 --port 8000` | Start the FastAPI server locally. |
 | `PYTHONPATH=. python3 scripts/chat_cli.py --patient juanita_delgado_001` | Start the minimal interactive CLI. |
 | `PYTHONPATH=. python3 main.py --patient juanita_delgado_001 --therapist therapist0` | Start the full CLI with scripted-message support. |
 | `PYTHONPATH=. python3 main.py --messages "Hello" "Tell me more"` | Run a scripted conversation. |
@@ -305,74 +309,66 @@ The automated unit tests cover:
 Notes:
 
 - Use Python 3.10+ for tests because the codebase uses modern type syntax.
-- The full local dependency set is in `agent/requirements.txt`, while the optimized dependency set for the Intel XPU Docker container build is maintained in `agent/requirements-xpu.txt` (which excludes pre-installed frameworks like `torch` and `vllm` to avoid overwriting hardware-optimized packages).
+- The Quick Start and the Dockerfile use `agent/requirements-xpu.txt` for the runtime dependencies. The full historical environment is recorded in `agent/requirements.txt`.
 - `tests/api-google-test.py` is a manual smoke test for provider initialization and generation, not part of the `unittest discover` pattern.
 
 ## Production
 
 ### Start without Docker
 
+Follow the [Quick Start](#quick-start) to install the runtime dependencies and configure a provider in `.env`, then start the API under your process manager.
+
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install --upgrade pip
-pip install -r agent/requirements.txt
-
-PYTHONPATH=. uvicorn agent.api.app:app --host 0.0.0.0 --port 8000
+.venv/bin/python -m uvicorn agent.api.app:app --host 127.0.0.1 --port 8000
 ```
-
-Set `.env` before starting the service. For production, keep secrets out of the repository and use a process manager such as systemd, launchd, Docker, or your deployment platform.
 
 ### Docker image
 
 ```bash
-docker build -t llmpatients-agent .
+docker build --build-arg BASE_IMAGE=python:3.11-slim -t llmpatients-agent .
 ```
 
-> [!TIP]
-> The `Dockerfile` is pre-configured to use `agent/requirements-xpu.txt` for dependencies when building the image. It uses `filter_reqs.py` to strip out already-installed packages in the base image, ensuring that optimized, pre-installed versions of PyTorch XPU and vLLM are never overwritten.
-
-Run with local data mounted:
+Use the [container provider settings](#docker-compose-api-service) in `.env` and mount the runtime data when starting the image. Keep the container port at `8000` for this mapping.
 
 ```bash
 docker run --rm \
   --env-file .env \
-  -p 8000:8000 \
+  -e PORT=8000 \
+  -p 127.0.0.1:8000:8000 \
   -v "$PWD/data:/app/data" \
+  -v "$PWD/config:/app/config:ro" \
   -v "$PWD/tests/runs:/app/tests/runs" \
   llmpatients-agent
 ```
 
-For Vertex AI, mount the credentials file into `/app/config/` or inject credentials through your platform secret manager.
-
 ### Docker Compose API service
 
-The current `docker-compose.yml` manages the API service and mounts local runtime data:
-The Compose project is named `llmpatients-agent`, parallel to LLMPatients-App's `llmpatients-app`.
+The standard Compose service uses a Python image and publishes the API at `127.0.0.1:8000` by default. Copy `.env.example` to `.env` if you have no existing configuration.
+
+- For Ollama running on the host with Docker Desktop, set `ollama_base_url=http://host.docker.internal:11434` in `.env`. On other Docker hosts, set `ollama_base_url` to the address the container can reach.
+- For Vertex AI, place the credentials file under `config/` and set `GOOGLE_APPLICATION_CREDENTIALS` to its path relative to the repository, such as `config/vertex-ai-api-key.json`.
 
 ```bash
-cp .env.example .env
-docker compose up -d
+docker compose up -d --build
 docker compose logs -f
-docker compose down
 ```
 
-Use `docker compose up -d --build` only when you need to force an image rebuild, such as after changing the `Dockerfile`, dependency files, or files copied into the image during build.
-The `.env` file is optional for Compose parsing, but the runtime still needs a valid provider configuration such as `model_provider` and `model_id`.
+Check the API at [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs). Stop it with `docker compose down`.
 
 Compose mounts:
 
 ```txt
 ./data       -> /app/data
+./config     -> /app/config (read-only)
 ./tests/runs -> /app/tests/runs
 ```
 
 It also creates a named `huggingface-cache` volume for downloaded models.
 
-Intel XPU device mounts are kept in the optional override file so default Compose runs on Docker Desktop and non-XPU hosts:
+On Linux with Intel XPU, configure `model_provider=local` and a compatible `model_id` in `.env`. The override selects the Intel vLLM base image and adds access to `/dev/dri`.
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.xpu.yml up -d
+docker compose -f docker-compose.yml -f docker-compose.xpu.yml up -d --build
 ```
 
 ### Deployment Notes
@@ -400,6 +396,7 @@ tests/                     Unit tests, manual API smoke test and run ledgers
 notebooks/                 Experimental data management and inference notebooks
 Dockerfile                 API image build
 docker-compose.yml         API service with local mounts and HF cache volume
+docker-compose.xpu.yml     Optional Intel XPU service settings
 .dockerignore              Docker build-context exclusions for local secrets and generated data
 .env.example               Example runtime and Compose environment file
 filter_reqs.py             Requirement filter for preloaded vLLM/XPU images
@@ -431,25 +428,7 @@ model_dtype=half
 
 ### `RuntimeError: oneCCL: ze_fd_manager.cpp:144 init_device_fds: EXCEPTION: opendir failed: could not open device directory`
 
-When deploying inside Docker on an Intel GPU/XPU host, the oneCCL communication library attempts to initialize inter-process communication for Level Zero buffers. If the default `pidfd` mechanism is blocked or unsupported, it falls back to a DRM-based (`drmfd`) exchange mechanism, which tries to scan the host's `/sys/class/drm` or `/dev/dri` directories. In restricted Docker environments (or deployments like Coolify), this leads to a permission/access crash.
-
-Even when setting `CCL_ZE_IPC_EXCHANGE=sockets`, the oneCCL startup code still initializes the file descriptor manager (`ze_fd_manager`) and can still trigger a fallback to `drmfd` checking.
-
-**Fix**: Enable elevated container privileges so that the oneAPI Level Zero runtime can access host-level hardware device details under `/sys/class/drm` and `/dev/dri`:
-
-1. In your **`docker-compose.yml`**, add `privileged: true` under the API service:
-   ```yaml
-   services:
-     api:
-       init: true
-       privileged: true  # Add this to resolve Level Zero sysfs access failures
-       devices:
-         - /dev/dri:/dev/dri
-   ```
-2. Alternatively, in your **`.env`** file, ensure standard XPU socket-based handle sharing is active:
-   ```env
-   CCL_ZE_IPC_EXCHANGE=sockets
-   ```
+Start the service with `docker-compose.xpu.yml`, check that `/dev/dri` exists on the host, and set `LLMPATIENTS_AGENT_RENDER_GROUP` to the host render group ID. The example `.env` sets `CCL_ZE_IPC_EXCHANGE=sockets` for Level Zero handle sharing.
 
 #### Highly Recommended Level Zero Performance Settings
 
@@ -467,11 +446,7 @@ UR_L0_USE_IMMEDIATE_COMMANDLISTS=1
 
 ### `vllm module is not installed`
 
-Local generation requires vLLM and compatible Torch packages. Use the Docker image based on `intel/vllm`, install vLLM in a compatible Python environment, or switch to:
-
-```env
-model_provider=vertex_ai
-```
+`model_provider=local` selects vLLM and requires a compatible vLLM/PyTorch installation. Use the Intel XPU override on supported Linux hardware or select Ollama or Vertex AI in `.env`.
 
 ### Vertex AI errors
 
@@ -501,7 +476,7 @@ Use the same `therapist_id`, `external_patient_id` and `session_id` for all turn
 
 ### XPU device access is missing
 
-Default Compose does not mount `/dev/dri`. On Linux hosts with Intel XPU devices, start with the optional override:
+On Linux hosts with Intel XPU devices, use the optional override and set `LLMPATIENTS_AGENT_RENDER_GROUP` to the host render group ID.
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.xpu.yml up -d
@@ -532,17 +507,3 @@ to see which questionnaires can run.
 - Rotate any credential that appears in logs, screenshots or shared messages.
 - Use `PSYLLM_EXPORT_TOKEN` before exposing `/export-logs` beyond local development.
 - Do not mount broad host directories into the container when a narrower `data`, `config` or cache mount is sufficient.
-
-## Citation
-
-If you use LLMPatients for research, cite the reference paper or project record used by your group:
-
-```bibtex
-@article{llmpatient2025,
-  title={LLMPatient: un sistema esperto ibrido per la simulazione multi-sessione di pazienti virtuali nella formazione psicoterapeutica},
-  author={UNIMIB Team},
-  journal={TBD},
-  year={2025},
-  url={https://github.com/unimib-whattadata/LLMPatients-Agent}
-}
-```
